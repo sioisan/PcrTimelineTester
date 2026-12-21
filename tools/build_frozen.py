@@ -47,6 +47,7 @@ ICON_PNG = ROOT / "src" / "PcrTimelineTester" / "app-icon.png"
 DIST = ROOT / "dist"
 BUILD = ROOT / "build"
 REQUIREMENTS = ROOT / "requirements-build.txt"
+DEFAULT_INDEX_URL = "https://pypi.org/simple"
 ICON_SIZES = (16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 128, 256)
 
 
@@ -78,7 +79,7 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _install_dependencies() -> bool:
+def _install_dependencies(index_url: str) -> bool:
     """在构建环境中安装有变动的依赖，返回是否需要重新分析。"""
     environment = Path(sys.prefix)
     marker = environment / "frozen-requirements.sha256"
@@ -86,13 +87,14 @@ def _install_dependencies() -> bool:
     if marker.is_file() and marker.read_text(encoding="ascii").strip() == fingerprint:
         return False
 
-    print("正在安装冻结构建依赖…", flush=True)
+    print("正在安装冻结构建依赖。下方会显示 pip 的下载和安装进度。", flush=True)
     marker.unlink(missing_ok=True)
     with TemporaryDirectory(prefix="pip-", dir=environment) as temporary:
         env = dict(os.environ, TMPDIR=temporary, TEMP=temporary, TMP=temporary)
         subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
-             "--only-binary=:all:", "-r", str(REQUIREMENTS)],
+            [sys.executable, "-u", "-m", "pip", "install", "--disable-pip-version-check",
+             "--no-input", "--progress-bar=off", "--timeout=20", "--retries=2", "-v",
+             "--index-url", index_url, "--only-binary=:all:", "-r", str(REQUIREMENTS)],
             cwd=ROOT, env=env, check=True,
         )
     marker.write_text(fingerprint + "\n", encoding="ascii")
@@ -167,13 +169,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="构建 PcrTimelineTester 的冻结版")
     parser.add_argument("--clean", action="store_true", help="清理构建缓存和旧产物后重建")
     parser.add_argument("--install-deps", action="store_true", help="在当前构建环境安装依赖")
+    parser.add_argument("--index-url", default=DEFAULT_INDEX_URL, help="构建依赖的索引地址（默认使用 PyPI 官方索引）")
     parser.add_argument("--console", action="store_true", help="保留控制台窗口（排查启动崩溃用）")
     parser.add_argument("--name", default=os.environ.get("PFT_FROZEN_NAME", "PcrTimelineTester"), help="产物名")
     args = parser.parse_args(argv)
     try:
-        dependencies_changed = args.install_deps and _install_dependencies()
+        dependencies_changed = args.install_deps and _install_dependencies(args.index_url)
     except subprocess.CalledProcessError as exc:
         print(f"构建依赖安装失败（退出码 {exc.returncode}）", file=sys.stderr)
+        print("请查看上方 pip 日志。若索引访问失败，可用 build.bat --index-url 指定可用镜像。", file=sys.stderr)
         return exc.returncode
     return build(clean=args.clean or dependencies_changed, name=args.name, console=args.console)
 
