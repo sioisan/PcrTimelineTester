@@ -346,6 +346,39 @@ def test_losing_first_step_then_extra_ub_wins_and_reloads(tmp_path):
     assert list(modes.get("cycle").read_save(job.workbook).frames[-1]) == [500]
 
 
+def test_branch_starts_replay_saved_layer_branches(tmp_path):
+    save = make_save(tmp_path, BASE)
+    session = CycleSession(
+        save,
+        CycleSettings(depth=2, width=2, branch_starts=1, diversity_keep=1),
+        tmp_path / "分支续跑",
+        client=Battles(save.unit_ids),
+        log=lambda _: None,
+    )
+
+    assert session.run() == 0
+    assert session.summary["branch_starts"] == 1
+    assert session.summary["branch_continuations"] >= 1
+    assert session.summary["final"] >= session.summary["baseline"]
+
+
+def test_cycle_restarts_keep_the_best_independent_route(tmp_path):
+    save = make_save(tmp_path, BASE)
+    logs = []
+    session = CycleSession(
+        save,
+        CycleSettings(depth=0, polish_stalls=1, search_seed=5, restarts=2),
+        tmp_path / "独立重启",
+        client=Battles(save.unit_ids),
+        log=logs.append,
+    )
+
+    assert session.run() == 0
+    assert session.summary["restarts"] == 2
+    assert session.summary["search_seed"] == 5
+    assert any("独立重启 2/2" in line for line in logs)
+
+
 def test_cancel_resumes_complete_frontier(tmp_path):
     save = make_save(tmp_path, BASE)
     folder = tmp_path/'run'
@@ -593,6 +626,45 @@ def test_phase_segment_moves_keep_nonmonotonic_shifts_out():
     ) for candidate in found)
 
 
+def test_barrier_moves_create_a_multi_lane_common_release_candidate():
+    from PcrTimelineTester.cycle import barrier_moves
+
+    axis = ((5000,), (5100,), (5150,), (5180,), (4900,), (900,))
+    trace = Trace({
+        "UBTime": axis[:5],
+        "TpChangeEvents": [],
+        "SkillExecEvents": [dict(UnitId=99, SkillId=1, StartFrame=5261, EndFrame=5300)],
+    }, list(range(5)))
+
+    found = [move.apply(axis, 5399) for move in barrier_moves(axis, trace, 5399, 32)]
+
+    assert ((5260,), (5260.001,), (5260.002,), (5260.003,), (4900,), (900,)) in found
+    assert all(candidate is None or all(
+        left < right for lane in candidate[:5] for left, right in zip(lane, lane[1:])
+    ) for candidate in found)
+
+
+def test_coordinated_phase_moves_combine_several_event_boundary_edits():
+    from PcrTimelineTester.cycle import coordinated_phase_moves
+
+    axis = ((300,), (400,), (500,), (600,), (700,), (900,))
+    trace = Trace({
+        "UBTime": axis[:5],
+        "TpChangeEvents": [],
+        "SkillExecEvents": [
+            dict(UnitId=1, SkillId=1, StartFrame=305, EndFrame=320),
+            dict(UnitId=2, SkillId=1, StartFrame=405, EndFrame=420),
+            dict(UnitId=3, SkillId=1, StartFrame=505, EndFrame=520),
+        ],
+    }, [1, 2, 3, 4, 5])
+
+    found = list(coordinated_phase_moves(axis, trace, 5399, 32))
+
+    assert found
+    assert any(len(move.edits) >= 3 for move in found)
+    assert all(move.apply(axis, 5399) is not None for move in found)
+
+
 def test_evolution_moves_mutate_multiple_inputs_deterministically():
     from random import Random
     from PcrTimelineTester.cycle import evolution_moves
@@ -614,6 +686,38 @@ def test_evolution_moves_mutate_multiple_inputs_deterministically():
     assert len(set(candidates)) == len(candidates)
     assert all(all(left < right for left, right in zip(lane, lane[1:]))
                for candidate in candidates for lane in candidate[:5])
+
+
+def test_search_seed_changes_randomized_candidate_order_without_changing_default():
+    from PcrTimelineTester.cycle import polish_moves
+
+    axis = ((300, 500), (400, 600), (450,), (470,), (490,), (900,))
+    trace = Trace({"UBTime": axis[:5], "TpChangeEvents": []}, list(range(5)))
+    default = list(polish_moves(axis, trace, 5399, 64, 0))
+    explicit_default = list(polish_moves(axis, trace, 5399, 64, 0, 0))
+    alternate = list(polish_moves(axis, trace, 5399, 64, 0, 1))
+
+    assert default == explicit_default
+    assert default != alternate
+
+
+def test_cycle_settings_accepts_search_diversity_and_branch_restart_options(tmp_path):
+    save = make_save(tmp_path, BASE)
+    spec = modes.get("cycle")
+    settings = spec.from_values({
+        "search_seed": 7,
+        "restarts": 3,
+        "diversity_keep": 2,
+        "branch_starts": 4,
+    }, save)
+
+    assert settings.search_seed == 7
+    assert settings.restarts == 3
+    assert settings.diversity_keep == 2
+    assert settings.branch_starts == 4
+    assert {param.name for param in spec.params} >= {
+        "search_seed", "restarts", "diversity_keep", "branch_starts",
+    }
 
 
 def test_layer_verifies_gain_from_segment_rescan(tmp_path, monkeypatch):

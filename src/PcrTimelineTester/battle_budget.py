@@ -76,8 +76,10 @@ def search_battles(mode, settings, *, targets=0, ub_count=0):
     if mode == modes.CYCLE:
         polish = settings.polish_limit * max(settings.candidates * 3, 10 * ub_count)
         sweep = math.ceil(settings.battle_time * 60 / settings.sweep_step) * 5 if settings.sweep_step else 0
-        return ((settings.depth * settings.width * settings.candidates * 2 + polish + sweep + 4)
-                * settings.samples + 2 * settings.review_seeds + 2 * settings.timing_radius * ub_count)
+        one = ((settings.depth * settings.width * settings.candidates * 2 + polish + sweep + 4)
+               * settings.samples + 2 * settings.review_seeds + 2 * settings.timing_radius * ub_count)
+        branch = settings.branch_starts * max(0, settings.depth - 1) * max(1, settings.candidates) * 2
+        return one * max(1, settings.restarts) + branch
     if mode == modes.ANNEAL:
         return (settings.iterations + 1) * (settings.restarts or 4) * settings.samples + 2
     if settings.algorithm == "ga":

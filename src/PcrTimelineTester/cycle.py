@@ -7,8 +7,8 @@ from .recovery import keep_failed_candidate, verifying
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict, dataclass
-from itertools import chain, combinations, islice, permutations, zip_longest
+from dataclasses import asdict, dataclass, replace
+from itertools import chain, combinations, islice, permutations, product, zip_longest
 import os
 from random import Random
 from pathlib import Path
@@ -59,6 +59,10 @@ class CycleSettings:
     timing_radius: int = 0
     sweep_step: int = 0
     lock_until: int = 0
+    search_seed: int = 0
+    restarts: int = 1
+    diversity_keep: int = 0
+    branch_starts: int = 0
 
     def __post_init__(self):
         if self.depth == 0 and self.polish_stalls == 0 and self.sweep_step == 0:
@@ -69,6 +73,14 @@ class CycleSettings:
             raise ValueError("全区间扫描步长须在 0 至 120 帧之间。")
         if not 0 <= self.lock_until <= FRAME_CEILING:
             raise ValueError("锁定前缀结束帧须在 0 至 5399 帧之间。")
+        if self.search_seed < 0:
+            raise ValueError("搜索种子不能小于 0。")
+        if self.restarts < 1:
+            raise ValueError("搜索重启次数至少为 1。")
+        if self.diversity_keep < 0:
+            raise ValueError("结构多样性保留数不能小于 0。")
+        if self.branch_starts < 0:
+            raise ValueError("每层分支续跑数不能小于 0。")
 
     @property
     def polish_limit(self):
@@ -76,6 +88,11 @@ class CycleSettings:
 
 
 Axis = tuple[tuple[float, ...], ...]
+
+
+def _random_seed(search_seed: int, salt: int, step: int = 0) -> int:
+    """把搜索随机性与战斗种子分开，并保持 search_seed=0 的旧路线。"""
+    return int(salt) + int(step) + int(search_seed) * 1_000_003
 
 
 def axis_key(rows) -> Axis:
@@ -704,7 +721,7 @@ def incoming_hit_moves(axis, trace):
     return interleave(by_hit)
 
 
-def interval_moves(axis, trace, end, layer):
+def interval_moves(axis, trace, end, layer, search_seed=0):
     """把满 TP 提前排入循环，再试移除后面的一次输入；也在相邻刀界内轮换取样。"""
     exchanges, scans = [], []
     for role, lane in enumerate(axis[:5]):
@@ -722,13 +739,13 @@ def interval_moves(axis, trace, end, layer):
             for dest in (low, high, (low + f)//2, (high + f)//2):
                 if dest != f:
                     scans.append(Move("调帧", role, old, with_frac(old, dest), "相邻 UB 间分段取样"))
-    rng = Random(5323 + layer)
+    rng = Random(_random_seed(search_seed, 5323, layer))
     rng.shuffle(scans)
     exchanges.sort(key=lambda v: v[:2])
     return interleave(([move for _, _, move in exchanges], scans))
 
 
-def locus_moves(axis, trace, end, limit, layer=0):
+def locus_moves(axis, trace, end, limit, layer=0, search_seed=0):
     """Scan the small timing locus around real events before broad mutations.
 
     A good axis often differs from a recorded one by only a few frames.  The
@@ -766,7 +783,7 @@ def locus_moves(axis, trace, end, limit, layer=0):
     # First try values that sit on an observed boundary, then widen to the
     # fixed-radius neighbourhood.  The seed makes layer-to-layer exploration
     # change without making a resumed run nondeterministic.
-    rng = Random(9473 + layer)
+    rng = Random(_random_seed(search_seed, 9473, layer))
     boundary, nearby = [], []
     for slot in by_slot:
         slot.sort(key=lambda item: (item[0], item[1], item[4]))
@@ -902,6 +919,127 @@ def phase_segment_moves(axis, end, limit):
     yield from islice(interleave([for_pattern(roles, deltas) for roles, deltas in patterns]), limit)
 
 
+def barrier_moves(axis, trace, end, limit, first=None):
+    """集中测试多名角色等待同一事件帧后再释放末段 UB。
+
+    旧的候选族只会把 UB 移到自己的 TP 满帧，或把整段按同一偏移平移。
+    一些高分路线会故意让多名角色在共同的技能／Boss 事件之后一起开 UB。
+    这种路线的单角色中间态通常掉伤，必须一次生成整组等待候选才有机会跨过去。
+    """
+    if limit <= 0:
+        return
+    floor = max(FRAME_FLOOR, int(first if first is not None else end // 2))
+    latest_tail = max((base_frame(row[-1]) for row in axis[:5] if row), default=floor)
+    barrier_ceiling = min(end, latest_tail + 180)
+    anchors = set(trace.party_edges)
+    for row in trace.edges:
+        anchors.update(row)
+    for row in trace.ready:
+        anchors.update(row)
+    targets = []
+    for anchor in sorted(anchors):
+        frame = base_frame(anchor)
+        if frame < floor or frame > barrier_ceiling:
+            continue
+        for delta in (-1, 0, 1):
+            target = frame + delta
+            if floor <= target <= end and target not in targets:
+                targets.append(target)
+    # 末段共同等待通常发生在最后一发 UB 后约一至两秒的事件窗口。
+    # 先覆盖这个窗口，再扩展到更远的收尾事件，避免预算被战斗结束边界占满。
+    preferred = [target for target in targets if latest_tail + 24 <= target <= latest_tail + 120]
+    fallback = [target for target in targets if target not in preferred]
+    def support(target):
+        return sum(
+            any(abs(base_frame(value) - target) <= 1 for value in row)
+            for row in trace.edges
+        )
+
+    center = latest_tail + 72
+    targets = sorted(preferred, key=lambda target: (-support(target), abs(target - center), target))
+    targets.extend(sorted(fallback, key=lambda target: (-support(target), abs(target - latest_tail), target)))
+
+    lanes = [tuple(row) for row in axis[:5]]
+    emitted = 0
+    for target in targets:
+        eligible = []
+        for role, lane in enumerate(lanes):
+            if not lane:
+                continue
+            old = lane[-1]
+            old_frame = base_frame(old)
+            if target - old_frame < 24 or target <= old_frame:
+                continue
+            eligible.append((role, old))
+        if len(eligible) < 2:
+            continue
+        # 先测完整集中释放，再保留去掉一人的分支，避免把低伤中间态当唯一入口。
+        sizes = range(min(5, len(eligible)), 1, -1)
+        for size in sizes:
+            for subset in combinations(eligible, size):
+                edits = tuple(
+                    Move("同步等待", role, old, float(target) + index / 1000,
+                         "等待共同事件帧后集中释放")
+                    for index, (role, old) in enumerate(subset)
+                )
+                move = GroupMove(edits, "同步等待")
+                candidate = move.apply(axis, end)
+                if candidate is None or candidate == axis:
+                    continue
+                yield move
+                emitted += 1
+                if emitted >= limit:
+                    return
+
+
+def coordinated_phase_moves(axis, trace, end, limit):
+    """一次组合三至五条车道的事件边界改动。
+
+    多角色换循环常常不能靠逐刀爬坡到达。这里从每条车道的事件边界附近取少量
+    候选，再组合成一条结构候选，让下一次回放直接重建整场事件。
+    """
+    if limit <= 0:
+        return
+    per_role = []
+    for role, lane in enumerate(axis[:5]):
+        choices = []
+        anchors = set(trace.edges[role]) | set(trace.party_edges)
+        for old in lane:
+            frame = base_frame(old)
+            ranked = []
+            for anchor in anchors:
+                anchor_frame = base_frame(anchor)
+                if abs(anchor_frame - frame) > 180 or anchor_frame == frame:
+                    continue
+                for delta in (-1, 0, 1):
+                    target = anchor_frame + delta
+                    if target < FRAME_FLOOR or target > end:
+                        continue
+                    move = Move("多角色相位", role, old, with_frac(old, target),
+                                "组合事件边界换循环")
+                    if move.apply(axis, end) is not None:
+                        ranked.append((abs(target - frame), target, move))
+            ranked.sort(key=lambda item: (item[0], item[1]))
+            choices.append([item[2] for item in ranked[:4]])
+        per_role.append(tuple(move for row in choices for move in row))
+
+    emitted = 0
+    for size in (5, 4, 3):
+        for roles in combinations(range(5), size):
+            options = [per_role[role][:4] for role in roles]
+            if any(not row for row in options):
+                continue
+            for selected in product(*options):
+                move = GroupMove(tuple(selected), "多角色相位")
+                candidate = move.apply(axis, end)
+                if candidate is None or candidate == axis:
+                    continue
+                yield move
+                emitted += 1
+                if emitted >= limit:
+                    return
+
+
 def evolution_moves(axis, trace, end, limit, rng):
     """Generate bounded random candidates that mutate two to four UB inputs."""
     slots = [
@@ -932,7 +1070,7 @@ def evolution_moves(axis, trace, end, limit, rng):
             yield move
 
 
-def moves(axis, trace, end, limit, donors=(), layer=0):
+def moves(axis, trace, end, limit, donors=(), layer=0, search_seed=0):
     inserts, deletes, adjustments, charges = [[] for _ in range(4)]
     for role, lane in enumerate(axis[:5]):
         ready = trace.ready[role]
@@ -963,10 +1101,16 @@ def moves(axis, trace, end, limit, donors=(), layer=0):
                                         f"跨过给 {dst + 1} 号位的充能帧 {frame}"))
     found = {}
     # 重复扩展相似的父轴时轮换刀位，避免各层永远只检查同一批收尾帧。
-    rng = Random(6151 + layer)
-    evolution = list(evolution_moves(axis, trace, end, max(1, limit // 4), Random(20261126 + layer)))
-    groups = [evolution, charges, list(interleave(inserts)), list(interleave(deletes)), list(interleave(adjustments)),
-              list(locus_moves(axis, trace, end, limit, layer).values()), list(suffix_moves(axis, trace, donors)),
+    rng = Random(_random_seed(search_seed, 6151, layer))
+    evolution = list(evolution_moves(
+        axis, trace, end, max(1, limit // 4), Random(_random_seed(search_seed, 20261126, layer))
+    ))
+    groups = [
+              list(islice(barrier_moves(axis, trace, end, max(1, limit // 4)), max(1, limit // 4))),
+              list(islice(coordinated_phase_moves(axis, trace, end, max(1, limit // 4)), max(1, limit // 4))),
+              evolution, charges, list(interleave(inserts)), list(interleave(deletes)), list(interleave(adjustments)),
+              list(locus_moves(axis, trace, end, limit, layer, search_seed).values()),
+              list(suffix_moves(axis, trace, donors)),
               joint_moves(axis, trace), list(phase_moves(axis, trace)),
               list(window_order_moves(axis, end, limit).values())]
     if layer:
@@ -986,17 +1130,17 @@ def moves(axis, trace, end, limit, donors=(), layer=0):
 
 
 def _generate_parent_choices(args):
-    parent, trace, end, limit, donors, layer, is_best = args
-    choices = moves(parent.axis, trace, end, limit, donors, layer)
+    parent, trace, end, limit, donors, layer, is_best, search_seed = args
+    choices = moves(parent.axis, trace, end, limit, donors, layer, search_seed)
     if layer:
         for move in islice(phase_segment_moves(parent.axis, end, max(1, limit // 8)), limit):
             candidate = move.apply(parent.axis, end)
             if candidate is not None and candidate != parent.axis:
                 choices.setdefault(candidate, move)
     if is_best:
-        probes = polish_moves(parent.axis, trace, end, max(1, limit // 8), layer)
-        loci = locus_moves(parent.axis, trace, end, max(1, limit // 2), layer)
-        targeted = islice(interval_moves(parent.axis, trace, end, layer), limit)
+        probes = polish_moves(parent.axis, trace, end, max(1, limit // 8), layer, search_seed)
+        loci = locus_moves(parent.axis, trace, end, max(1, limit // 2), layer, search_seed)
+        targeted = islice(interval_moves(parent.axis, trace, end, layer, search_seed), limit)
         add_burst_choices(choices, parent.axis, trace, end, max(1, limit // 4))
         for move in targeted:
             candidate = move.apply(parent.axis, end)
@@ -1006,7 +1150,7 @@ def _generate_parent_choices(args):
             choices.setdefault(candidate, move)
         sample = list(probes)
         if len(sample) > limit:
-            sample = Random(2927 + layer).sample(sample, limit)
+            sample = Random(_random_seed(search_seed, 2927, layer)).sample(sample, limit)
         for candidate in sample:
             choices.setdefault(candidate, probes[candidate])
     return parent, choices
@@ -1105,9 +1249,9 @@ def segment_rescan_moves(axis, parent, trace, end):
     yield from interleave((interleave(by_slot), chain.from_iterable(map(pair_options, pairs))))
 
 
-def polish_moves(axis, trace, end, limit, round_no):
+def polish_moves(axis, trace, end, limit, round_no, search_seed=0):
     """分别给单刀、双人联动、连开换序和增删刀留出预算。"""
-    rng = Random(8017 + round_no)
+    rng = Random(_random_seed(search_seed, 8017, round_no))
     slots = sorted((base_frame(v), role, v) for role, row in enumerate(axis[:5]) for v in row)
     fine, singles, pairs, orders, structure = [], [], [], [], []
 
@@ -1148,7 +1292,9 @@ def polish_moves(axis, trace, end, limit, round_no):
         for t in row:
             structure.append(Move("补刀", role, None, t, "TP 到账时试加一发"))
         structure.append(Move("补刀", role, None, end - 1, "收尾试加一发"))
-    groups = [singles, pairs, orders, list(window_order_moves(axis, end, limit).values()), structure, joint_moves(axis, trace),
+    groups = [list(islice(barrier_moves(axis, trace, end, max(1, limit // 4)), max(1, limit // 4))),
+              list(islice(coordinated_phase_moves(axis, trace, end, max(1, limit // 4)), max(1, limit // 4))),
+              singles, pairs, orders, list(window_order_moves(axis, end, limit).values()), structure, joint_moves(axis, trace),
               list(phase_moves(axis, trace)), list(suffix_moves(axis, trace, ()))]
     # 一帧联动不依赖单刀预筛，完整覆盖每一对相邻队友。
     found = {}
@@ -1366,12 +1512,15 @@ class CycleJob:
         self.polish_history = []
         self.donors = []
         self.by_count = {}
+        self.branch_archive = []
+        self.restart_index = 0
         self._candidate_pool = None
         self.parallel_candidates = True
         self.progress_stage = "准备"
         if state and state.get("mode") != "cycle":
             raise ValueError("续跑状态与循环搜索模式不匹配。")
         if state and state.get("baseline") and state.get("best"):
+            self.restart_index = int(state.get("restart_index", 0))
             self.best = Branch.restore(state["best"])
             self.baseline = Branch.restore(state["baseline"])
             self.frontier = [Branch.restore(v) for v in state["frontier"]]
@@ -1380,6 +1529,7 @@ class CycleJob:
             self.polish_history = list(state.get("polish_history", []))
             self.donors = [axis_key(d) for d in state.get("donors", ())]
             self.by_count = {int(k): Branch.restore(v) for k,v in state.get("by_count", {}).items()}
+            self.branch_archive = list(state.get("branch_archive", ()))
             self.prior_battles = state["battles"]
 
     def cancel(self):
@@ -1402,10 +1552,44 @@ class CycleJob:
         return self.prior_battles + self.client.battles
 
     def checkpoint(self):
-        return dict(mode="cycle", baseline=asdict(self.baseline) if self.baseline else None,
-                    best=asdict(self.best) if self.best else None, frontier=[asdict(b) for b in self.frontier],
-                    expanded=sorted(self.expanded), history=self.history, polish_history=self.polish_history, battles=self.simulations, donors=self.donors,
-                    by_count={k: asdict(v) for k, v in self.by_count.items()})
+        state = dict(mode="cycle", baseline=asdict(self.baseline) if self.baseline else None,
+                     best=asdict(self.best) if self.best else None,
+                     frontier=[asdict(b) for b in self.frontier], expanded=sorted(self.expanded),
+                     history=self.history, polish_history=self.polish_history, battles=self.simulations,
+                     donors=self.donors, by_count={k: asdict(v) for k, v in self.by_count.items()},
+                     branch_archive=self.branch_archive, restart_index=self.restart_index,
+                     search_seed=self.settings.search_seed)
+        owner = getattr(self, "session", None)
+        if owner is not None:
+            state["session"] = owner.checkpoint_metadata(self)
+        return state
+
+    def _branch_signature(self, branch, sources):
+        kind = sources.get(branch.axis, (None, ""))[1]
+        tail = tuple(tuple(base_frame(value) for value in row[-2:]) for row in branch.axis[:5])
+        return branch.counts, kind, tail
+
+    def _select_diverse_frontier(self, pool, sources, width):
+        """按结构签名预留分支，再用伤害填满剩余名额。"""
+        if not pool or width <= 0:
+            return []
+        target = min(width, self.settings.diversity_keep)
+        selected = []
+        signatures = set()
+        for branch in sorted(pool, key=lambda item: -item.metric):
+            signature = self._branch_signature(branch, sources)
+            if signature in signatures:
+                continue
+            signatures.add(signature)
+            selected.append(branch)
+            if len(selected) >= target:
+                break
+        for branch in sorted(pool, key=lambda item: -item.metric):
+            if branch not in selected:
+                selected.append(branch)
+            if len(selected) >= width:
+                break
+        return selected[:width]
 
     def evaluate(self, proposals):
         keys = [axis for axis in proposals if self.preserves_prefix(axis)]
@@ -1553,7 +1737,7 @@ class CycleJob:
             self.progress_stage = f"生成第 {index}/{len(self.frontier)} 个分支候选"
             trace = self.trace(b)
             tasks.append((b, trace, end, self.settings.candidates, donors, len(self.history),
-                          b.axis == self.best.axis))
+                          b.axis == self.best.axis, self.settings.search_seed))
         parallel = self.parallel_candidates and type(self.client) is CycleClient and len(tasks) > 1
         if parallel:
             workers = min(len(tasks), max(1, (os.cpu_count() or 2) - 1))
@@ -1652,6 +1836,22 @@ class CycleJob:
                 key = (b.metric, self.behavior[b.axis])
                 representatives.setdefault(key, b)
             ranked = list(representatives.values())
+            if self.settings.branch_starts:
+                archive = self._select_diverse_frontier(
+                    ranked, sources, self.settings.branch_starts,
+                )
+                known = {
+                    axis_key(item["branch"]["axis"])
+                    for item in self.branch_archive
+                }
+                for branch in archive:
+                    if branch.axis in known:
+                        continue
+                    self.branch_archive.append({
+                        "layer": len(self.history) + 1,
+                        "branch": asdict(branch),
+                    })
+                    known.add(branch.axis)
             # 低伤的前置改动也有独立的复跑名额。
             self.record_counts(ranked)
             shortlist = list(ranked[:width])
@@ -1663,7 +1863,7 @@ class CycleJob:
             shortlist.extend(more[:width])
             # 每个操作家族先选评分最高的代表，只为可能入围的轴请求大回放。
             for kind in ("调充能", "群充联动", "删刀", "补刀", "调帧", "重排", "联动", "小技能衔接", "恢复可放", "受击衔接",
-                         "换循环", "换段", "相位换段", "分段复扫", "对齐爆发", "世界线对齐", "组合"):
+                         "换循环", "换段", "相位换段", "分段复扫", "对齐爆发", "世界线对齐", "同步等待", "多角色相位", "组合"):
                 representative = next((b for b in ranked if sources[b.axis][1] == kind), None)
                 if representative:
                     shortlist.append(representative)
@@ -1679,7 +1879,7 @@ class CycleJob:
             picks = [ranked[0]]
             if width >= 3 and more[0] != picks[0] and sum(more[0].counts) > sum(picks[0].counts):
                 picks.append(more[0])
-            for kind in ("相位换段",):
+            for kind in ("相位换段", "同步等待", "多角色相位"):
                 representative = next(
                     (branch for branch in distinct if sources[branch.axis][1] == kind),
                     None,
@@ -1697,7 +1897,11 @@ class CycleJob:
                 if diverse:
                     picks.append(max(diverse, key=lambda b: b.metric))
             picks.extend(b for b in distinct if b not in picks)
-            next_frontier = picks[:width]
+            pool = list(dict.fromkeys([*picks, *distinct, *more]))
+            next_frontier = (
+                self._select_diverse_frontier(pool, sources, width)
+                if self.settings.diversity_keep else picks[:width]
+            )
         else:
             next_frontier = []
         self.behavior.clear()
@@ -1735,10 +1939,12 @@ class CycleJob:
 
     def _local_polish(self, parent, end, round_no):
         trace = self.trace(parent)
-        proposals = polish_moves(parent.axis, trace, end, self.settings.candidates, round_no)
+        proposals = polish_moves(parent.axis, trace, end, self.settings.candidates, round_no,
+                                 self.settings.search_seed)
         add_burst_choices(proposals, parent.axis, trace, end, max(1, self.settings.candidates // 4))
         self.add_common_bursts(proposals, parent, end)
-        loci = locus_moves(parent.axis, trace, end, max(1, self.settings.candidates // 3), round_no)
+        loci = locus_moves(parent.axis, trace, end, max(1, self.settings.candidates // 3), round_no,
+                           self.settings.search_seed)
         for axis, move in loci.items():
             proposals.setdefault(axis, move)
         paths = {axis: (*parent.path, move.describe(self.names)) for axis, move in proposals.items()}
@@ -1816,12 +2022,42 @@ class CycleSession:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.workbook = None
         self.summary = {}
+        self.global_best = None
+        self.global_baseline = None
+        self.global_by_count = {}
+        self.global_polish_history = []
+        self._restart_jobs = []
+        self.phase = "main"
+        self.active_branch = False
+        self.branch_entries = []
+        self.branch_cursor = 0
+        self.archive_sources = []
+        self._resume_meta = (resume_state or {}).get("session") or {}
+        if self._resume_meta:
+            self.phase = self._resume_meta.get("phase", "main")
+            self.active_branch = bool(self._resume_meta.get("active_branch", False))
+            self.branch_entries = list(self._resume_meta.get("branch_entries", ()))
+            self.branch_cursor = int(self._resume_meta.get("branch_cursor", 0))
+            self.archive_sources = list(self._resume_meta.get("archive_sources", ()))
+            if self._resume_meta.get("global_best"):
+                self.global_best = Branch.restore(self._resume_meta["global_best"])
+            if self._resume_meta.get("global_baseline"):
+                self.global_baseline = Branch.restore(self._resume_meta["global_baseline"])
+            self.global_by_count = {
+                int(key): Branch.restore(value)
+                for key, value in self._resume_meta.get("global_by_count", {}).items()
+            }
+            self.global_polish_history = list(self._resume_meta.get("global_polish_history", ()))
         client = client or CycleClient(
             context=save.request_context(battle_time=settings.battle_time, battle_seed=settings.seed),
             endpoint=settings.endpoint, seeds=JobSettings(seed=settings.seed, samples=settings.samples).seeds(),
             timeout=settings.timeout, batch_size=settings.batch_size, log=log,
         )
-        self.job = CycleJob(save, settings, client, log, resume_state)
+        active_settings = settings
+        if resume_state and (resume_meta := resume_state.get("session")):
+            active_settings = CycleSettings(**resume_meta.get("active_settings", asdict(settings)))
+        self.job = CycleJob(save, active_settings, client, log, resume_state)
+        self.job.session = self
         write_json(self.run_dir / CONFIG, dict(mode="cycle", excel=str(save.path), settings=asdict(settings)))
 
     @property
@@ -1835,9 +2071,137 @@ class CycleSession:
         self.job.close()
         self.job.client.close()
 
+    def _merge_job_result(self, job):
+        if job.baseline is not None and self.global_baseline is None:
+            self.global_baseline = job.baseline
+        if job.best is not None and (self.global_best is None or job.best.metric > self.global_best.metric):
+            self.global_best = job.best
+        for count, branch in job.by_count.items():
+            current = self.global_by_count.get(count)
+            if current is None or branch.metric > current.metric:
+                self.global_by_count[count] = branch
+        self.global_polish_history.extend(job.polish_history)
+        if job.branch_archive:
+            self.archive_sources.append({
+                "restart_index": job.restart_index,
+                "branch_archive": list(job.branch_archive),
+            })
+
+    def checkpoint_metadata(self, job):
+        return dict(
+            phase=self.phase,
+            active_branch=self.active_branch,
+            active_settings=asdict(job.settings),
+            active_restart_index=job.restart_index,
+            global_best=asdict(self.global_best) if self.global_best else None,
+            global_baseline=asdict(self.global_baseline) if self.global_baseline else None,
+            global_by_count={key: asdict(value) for key, value in self.global_by_count.items()},
+            global_polish_history=self.global_polish_history,
+            archive_sources=self.archive_sources,
+            branch_entries=self.branch_entries,
+            branch_cursor=self.branch_cursor,
+        )
+
+    def _run_search_job(self, job):
+        """执行一条独立路线，调用方负责合并其结果。"""
+        self.job = job
+        job.session = self
+        if not self.cancelled_requested:
+            if job.baseline is None:
+                job.initialize()
+            elif job.baseline.actual_damage is None:
+                job.refresh_legacy_scores()
+        while job.frontier and len(job.history) < job.settings.depth and not self.cancelled_requested:
+            n = job.settings.flat_layers
+            if n and job.settings.polish_stalls and len(job.history) >= n:
+                previous = job.history[-n - 1]["damage"] if len(job.history) > n else job.baseline.metric
+                if job.history[-1]["damage"] <= previous:
+                    self.log(f"连续 {n} 层没有新高，转入最高轴精调。")
+                    break
+            job.advance()
+            write_json(self.run_dir / STATE, job.checkpoint())
+        write_json(self.run_dir / STATE, job.checkpoint())
+        if self.cancelled_requested:
+            return
+        while job.needs_polish() and not self.cancelled_requested:
+            job.polish()
+            write_json(self.run_dir / STATE, job.checkpoint())
+        self._merge_job_result(job)
+
+    def _branch_state(self, base, branch):
+        return dict(
+            mode="cycle",
+            baseline=asdict(base),
+            best=asdict(branch),
+            frontier=[asdict(branch)],
+            expanded=[],
+            history=[],
+            polish_history=[],
+            battles=0,
+            donors=[self.save.frames, branch.axis],
+            by_count={},
+            branch_archive=[],
+        )
+
+    def _run_branch_continuations(self, jobs):
+        if not self.settings.branch_starts or not self.settings.depth:
+            return
+        if not self.branch_entries:
+            entries = []
+            seen = set()
+            for source in self.archive_sources:
+                for item in source.get("branch_archive", ()):
+                    branch = Branch.restore(item["branch"])
+                    if branch.axis not in seen:
+                        entries.append((int(item.get("layer", 0)), branch))
+                        seen.add(branch.axis)
+            entries.sort(key=lambda item: (-item[1].metric, item[0]))
+            self.branch_entries = [
+                {"layer": layer, "branch": asdict(branch)} for layer, branch in entries
+            ]
+        base = self.global_baseline or jobs[0].baseline
+        if self.branch_cursor == 0:
+            self.log(f"保存了 {len(self.branch_entries)} 个分支，开始分别续跑。")
+        self.phase = "branches"
+        if not self.active_branch:
+            write_json(self.run_dir / STATE, jobs[0].checkpoint())
+        while self.branch_cursor < len(self.branch_entries):
+            if self.cancelled_requested:
+                return
+            index = self.branch_cursor + 1
+            item = self.branch_entries[self.branch_cursor]
+            layer, branch = int(item["layer"]), Branch.restore(item["branch"])
+            remaining = self.settings.depth - layer
+            if remaining <= 0:
+                self.branch_cursor += 1
+                continue
+            branch_settings = replace(
+                self.settings,
+                depth=remaining,
+                restarts=1,
+                branch_starts=0,
+                search_seed=self.settings.search_seed + 1000 + index,
+            )
+            state = self._branch_state(base, branch)
+            branch_job = CycleJob(self.save, branch_settings, jobs[0].client, self.log, state)
+            branch_job.restart_index = index
+            self.active_branch = True
+            write_json(self.run_dir / STATE, branch_job.checkpoint())
+            self._run_search_job(branch_job)
+            if branch_job.best is not None and (
+                self.global_best is None or branch_job.best.metric > self.global_best.metric
+            ):
+                self.global_best = branch_job.best
+            self.branch_cursor += 1
+            self.active_branch = False
+            self.log(f"分支续跑 {index}/{len(self.branch_entries)} 完成，最高 {self.global_best.metric:,.0f}。")
+            write_json(self.run_dir / STATE, jobs[0].checkpoint())
+
     def _save_stopped_best(self):
         job = self.job
-        best = job.best if job.best and job.best.actual_damage is not None else None
+        best = self.global_best if self.global_best and self.global_best.actual_damage is not None else None
+        if best is None and job.best and job.best.actual_damage is not None:
+            best = job.best
         if job.results:
             axis, out = max(job.results.items(), key=lambda item: item[1].metric)
             if best is None or out.metric > best.metric:
@@ -1869,7 +2233,8 @@ class CycleSession:
         )
         self.workbook = workbook
         self.summary = dict(
-            mode="cycle", cancelled=True, baseline=job.baseline.metric if job.baseline else None,
+            mode="cycle", cancelled=True, baseline=(self.global_baseline or job.baseline).metric
+            if (self.global_baseline or job.baseline) else None,
             final=metric, battles=job.simulations, path=list(path), result_workbook=str(workbook),
         )
         write_json(self.run_dir / REPORT_JSON, self.summary)
@@ -1892,31 +2257,53 @@ class CycleSession:
         disable_client_modes(job.client)
         if materialized:
             job.client.imported_modes_materialized = True
-        if not self.cancelled_requested:
-            if job.baseline is None:
-                job.initialize()
-            elif job.baseline.actual_damage is None:
-                job.refresh_legacy_scores()
-        while job.frontier and len(job.history) < self.settings.depth and not self.cancelled_requested:
-            n = self.settings.flat_layers
-            if n and self.settings.polish_stalls and len(job.history) >= n:
-                previous = job.history[-n-1]["damage"] if len(job.history) > n else job.baseline.metric
-                if job.history[-1]["damage"] <= previous:
-                    self.log(f"连续 {n} 层没有新高，转入最高轴精调。")
+        if self.phase == "branches":
+            if self.active_branch:
+                self._run_search_job(job)
+                self.branch_cursor += 1
+                self.active_branch = False
+                write_json(self.run_dir / STATE, job.checkpoint())
+            self._run_branch_continuations([job])
+        else:
+            self._run_search_job(job)
+        if self.cancelled_requested:
+            self._save_stopped_best()
+            return 130
+        if self.phase != "branches" or not self._restart_jobs:
+            self._restart_jobs = [job]
+        if self.phase != "branches":
+            first_restart = job.restart_index + 1
+            for restart_index in range(first_restart, self.settings.restarts):
+                if self.cancelled_requested:
                     break
-            job.advance()
-            write_json(self.run_dir / STATE, job.checkpoint())
-        write_json(self.run_dir / STATE, job.checkpoint())
+                restart_settings = replace(
+                    self.settings,
+                    search_seed=self.settings.search_seed + restart_index,
+                    restarts=1,
+                    branch_starts=0,
+                )
+                restart_job = CycleJob(self.save, restart_settings, job.client, self.log)
+                restart_job.restart_index = restart_index
+                self.log(f"独立重启 {restart_index + 1}/{self.settings.restarts}，搜索种子 {restart_settings.search_seed}。")
+                self._run_search_job(restart_job)
+                self._restart_jobs.append(restart_job)
+                if self.cancelled_requested:
+                    break
+            if self.cancelled_requested:
+                self._save_stopped_best()
+                return 130
+            self._run_branch_continuations(self._restart_jobs)
         if self.cancelled_requested:
             self._save_stopped_best()
             return 130
-        while job.needs_polish() and not self.cancelled_requested:
-            job.polish()
-            write_json(self.run_dir / STATE, job.checkpoint())
-        if self.cancelled_requested:
-            self._save_stopped_best()
-            return 130
-        best, base = job.best, job.baseline
+        final_job = max(self._restart_jobs, key=lambda item: item.best.metric if item.best else float("-inf"))
+        job = self.job = final_job
+        if self.global_best is not None:
+            job.best = self.global_best
+        job.by_count = self.global_by_count
+        job.polish_history = self.global_polish_history
+        best = job.best
+        base = self.global_baseline or job.baseline
         paired = []
         if self.settings.review_seeds:
             seeds = JobSettings(seed=self.settings.seed, samples=self.settings.review_seeds).seeds()
@@ -1937,6 +2324,9 @@ class CycleSession:
         lines = [f"起点评分 {base.metric:,.0f}，首种子实伤 {base.actual_damage:,}，实放 UB {base.counts}",
                  f"最终评分 {best.metric:,.0f}，首种子实伤 {best.actual_damage:,}，实放 UB {best.counts}",
                  f"实际 UB 次数按首个种子统计，位号顺序为 {'、'.join(job.names)}。",
+                 f"搜索种子 {self.settings.search_seed}，独立重启 {self.settings.restarts} 次，结构多样性保留 {self.settings.diversity_keep} 个。",
+                 f"每层分支续跑 {self.settings.branch_starts} 个，实际续跑 {self.branch_cursor} 个。"
+                 if self.settings.branch_starts else "未启用每层分支续跑。",
                  *best.path, "实放总次数及各自最高整场期望伤害",
                  *(f"{n} 发　{b.metric:,.0f}　{b.counts}" for n,b in sorted(job.by_count.items()))]
         if job.polish_history:
@@ -1997,6 +2387,11 @@ class CycleSession:
                             battles=job.simulations, cache_hits=getattr(job.client, "cache_hits", 0),
                             cache_misses=getattr(job.client, "cache_misses", 0),
                             polish_history=job.polish_history,
+                            search_seed=self.settings.search_seed,
+                            restarts=self.settings.restarts,
+                            diversity_keep=self.settings.diversity_keep,
+                            branch_starts=self.settings.branch_starts,
+                            branch_continuations=self.branch_cursor,
                             sweep_step=self.settings.sweep_step,
                             paired_review=paired, timing_radius=self.settings.timing_radius,
                             timing_review=timing, result_workbook=str(self.workbook))
