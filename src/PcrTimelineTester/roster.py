@@ -26,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
-from .client import TuneError, _expected_damage, simulation_url
+from .client import TuneError, _expected_damage, require_boss_hp_support, simulation_url
 from .bootstrap import disable_client_modes, materialize_saved_modes
 from .datas import unit_talent, unit_width
 from .savefile import SaveFile, UNIT_FIELDS, frame_axis
@@ -671,14 +671,19 @@ class TeamEvaluator:
             NeedOnceResult=self.expected_damage,
         )
         if boss_current_hp is not None:
-            if int(boss_current_hp) <= 0:
-                raise ValueError("Boss 当前 HP 必须大于 0")
-            body["BossCurrentHp"] = int(boss_current_hp)
+            if int(boss_current_hp) < 0:
+                raise ValueError("Boss 当前 HP 不能小于 0")
+            if not self.save.enemy_ids:
+                raise ValueError("Boss 当前 HP 需要至少一个敌人 ID")
+            body["BossHpByEnemyId"] = {
+                **body.get("BossHpByEnemyId", {}),
+                int(self.save.enemy_ids[0]): int(boss_current_hp),
+            }
         if boss_hps is not None:
             values = {int(enemy_id): int(hp) for enemy_id, hp in boss_hps.items()}
             if any(enemy_id <= 0 or hp < 0 for enemy_id, hp in values.items()):
                 raise ValueError("Boss HP 映射需要正数 enemy_id 和非负 HP")
-            body["BossHpByEnemyId"] = values
+            body["BossHpByEnemyId"] = {**body.get("BossHpByEnemyId", {}), **values}
         return body
 
     # -------------------------------------------------------- 打分
@@ -890,9 +895,9 @@ class TeamEvaluator:
             "result": int(item.get("Result") if item.get("Result") is not None else -1),
             "seed": seed,
         }
-        requested_hp = request.get("BossCurrentHp")
         requested_hps = request.get("BossHpByEnemyId")
-        if require_hp or requested_hp is not None or requested_hps is not None:
+        require_boss_hp_support(request, item)
+        if require_hp:
             validation = item.get("Validation")
             enemy_ids = request.get("GuildEnemyList") or ()
             if (not isinstance(validation, dict) or validation.get("Checked") is not True
@@ -903,10 +908,6 @@ class TeamEvaluator:
                 raise TuneError("算器没有返回逐敌人 HP 快照，请更新 PCRCalculator 服务")
             required_ids = set(enemy_ids)
             overrides = {int(key): value for key, value in (requested_hps or {}).items()}
-            if requested_hp is not None and requested_hps is None:
-                if not enemy_ids or validation.get("MainEnemyId") != enemy_ids[0]:
-                    raise TuneError("算器回包的主 Boss 与请求不一致")
-                overrides[enemy_ids[0]] = requested_hp
             required_ids.update(overrides)
             final_hps = {}
             initial_hps = {}

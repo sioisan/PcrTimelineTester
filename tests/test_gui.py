@@ -21,51 +21,6 @@ class _Value:
         return self.value
 
 
-@pytest.mark.parametrize("rounds", [2, None])
-def test_auto_run_reuses_settings_and_rolls_over_to_next_round(tmp_path, rounds):
-    app = object.__new__(App)
-    modes_in_order = (modes.GA, modes.CYCLE, modes.GA, modes.ANNEAL)
-    settings = {mode: object() for mode in modes_in_order}
-    sequence = tuple((mode, settings[mode]) for mode in modes_in_order)
-    app.auto_run = AutoRun(tmp_path, sequence, rounds)
-    app.save = SimpleNamespace(path=tmp_path / "起始.xlsx")
-    app.selection = set()
-    app._append_log = app._close_log_file = app._set_running = app.save_settings = Mock()
-    app.status_var = app.stop_button = Mock()
-    app.open_axis = Mock(side_effect=lambda path, **_: setattr(app.save, "path", path))
-    app._batch_window = None
-    app._report_error = Mock()
-    launches = []
-
-    def launch(spec, options, targets, folder):
-        launches.append((spec.key, options, app.save.path, folder))
-        workbook = folder / "结果.xlsx"
-        workbook.touch()
-        app.session = SimpleNamespace(workbook=workbook, cancel=Mock())
-
-    app._launch_search = launch
-    app._launch_auto_step()
-    for step in range(8):
-        assert app.session is not None
-        if rounds is None and step == 7:
-            app.stop()
-            app.session.cancel.assert_called_once_with()
-            app._on_finished(CANCELLED)
-        else:
-            app._on_finished(OK)
-
-    assert app.auto_run is None
-    assert len(launches) == 8
-    for index, (mode, options, source, folder) in enumerate(launches):
-        assert mode == modes_in_order[index % len(modes_in_order)]
-        assert options is settings[mode]
-        assert source == (launches[index - 1][3] / "结果.xlsx" if index else tmp_path / "起始.xlsx")
-        assert folder.parent == tmp_path
-        assert folder.name.startswith(f"{index + 1:04d}-")
-    app._report_error.assert_not_called()
-    app.status_var.set.assert_called_with(
-        "挂机完成，共 2 轮、8 步" if rounds else "挂机已停止（第 2 轮 · 4/4 · 退火）"
-    )
 
 
 def _app(*, current_team, pool, team):

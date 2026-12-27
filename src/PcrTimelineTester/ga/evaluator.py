@@ -18,7 +18,7 @@ from typing import Sequence
 
 import httpx
 
-from ..client import TuneError, _expected_damage, simulation_url
+from ..client import TuneError, _expected_damage, require_boss_hp_support, simulation_url
 from .engine import BattleSample, Evaluation
 from .fingerprint import ActionProgressFingerprint
 from .semantics import (
@@ -157,6 +157,7 @@ class GaEvaluator:
                 raise TuneError(f"接口回包第 {index + 1} 项必须是对象")
             if result.get("Success") is not True:
                 raise TuneError(f"战斗失败（第 {index + 1} 项）：{result.get('Message') or '没有说明'}")
+            require_boss_hp_support(request, result)
             expected = request["Settings"]["RandomSeed"]
             if type(result.get("CurrentSeed")) is not int or result["CurrentSeed"] != expected:
                 raise TuneError("接口回包的 CurrentSeed 与固定战斗种子不符")

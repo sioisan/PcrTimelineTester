@@ -13,8 +13,7 @@
 
 图标走第三方镜像站 ``https://wthee.xyz/redive/jp/resource/icon/unit/{角色号}{两位后缀}.webp``，
 文件名是「4 位角色号 + 11/31/61」（``115001`` 对应 ``115011.webp``）。只认 ``unitId < 190000``
-的角色，缓存放在 ``%LOCALAPPDATA%\\PcrTimelineTester\\icons``，文件名就是那串 6 位编码，
-所以 ``icon.zip`` 可以直接解压进去当默认图标包用。
+的角色，缓存放在 ``%LOCALAPPDATA%\\PcrTimelineTester\\icons``，文件名就是那串 6 位编码。
 """
 
 from __future__ import annotations
@@ -24,7 +23,6 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-import zipfile
 
 import httpx
 
@@ -588,49 +586,3 @@ class _ClientPool:
 
 
 _client_pool = _ClientPool()
-
-
-# -------------------------------------------------------------------- 图标包
-def import_icon_pack(zip_path: Path, *, progress=None, log=print) -> int:
-    """把 ``icon.zip`` 里的 ``*.webp`` 解压进图标缓存目录，返回解压数量。"""
-    zip_path = Path(zip_path)
-    target = icon_dir()
-    target.mkdir(parents=True, exist_ok=True)
-    count = 0
-    with zipfile.ZipFile(zip_path) as archive:
-        members = [item for item in archive.infolist() if item.filename.lower().endswith(ICON_HANDLE)]
-        total = len(members)
-        if total == 0:
-            log("图标包：这个压缩包里没有 .webp 文件。")
-            return 0
-        for index, item in enumerate(members, start=1):
-            name = Path(item.filename.replace("\\", "/")).name
-            if not name or name.startswith("."):
-                continue
-            destination = target / name
-            if destination.is_file():
-                continue
-            with archive.open(item) as source, destination.open("wb") as sink:
-                while True:
-                    chunk = source.read(64 * 1024)
-                    if not chunk:
-                        break
-                    sink.write(chunk)
-            count += 1
-            if progress is not None:
-                progress(index, total, name)
-    log(f"图标包：解压 {count} 个图标到 {target}")
-    return count
-
-
-
-# -------------------------------------------------------------------- 图标确认
-def find_icon_pack(*roots: Path) -> Path | None:
-    """在几个候选目录里找 ``icon.zip``（发布包和源码目录都放同一份）。"""
-    for root in roots:
-        if root is None:
-            continue
-        candidate = Path(root) / "icon.zip"
-        if candidate.is_file():
-            return candidate
-    return None

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import zipfile
 
 import pytest
 
@@ -146,20 +145,6 @@ def test_download_icons_skips_cache_and_reports_progress(tmp_path: Path, monkeyp
     assert (icon_root / "115031.webp").read_bytes() == b"webp"
     assert events[-1][:2] == (1, 1)
     assert not any("999999999" in url for url in client.seen)
-
-
-def test_import_icon_pack_unpacks_webp_only(tmp_path: Path, monkeypatch) -> None:
-    icon_root = tmp_path / "icons"
-    monkeypatch.setattr(datas, "icon_dir", lambda: icon_root)
-    pack = tmp_path / "icon.zip"
-    with zipfile.ZipFile(pack, "w") as archive:
-        archive.writestr("100111.webp", b"one")
-        archive.writestr("folder/115011.webp", b"two")
-        archive.writestr("readme.txt", b"skip")
-    assert datas.import_icon_pack(pack, log=lambda *_args: None) == 2
-    assert (icon_root / "100111.webp").read_bytes() == b"one"
-    assert (icon_root / "115011.webp").read_bytes() == b"two"
-    assert not (icon_root / "readme.txt").exists()
 
 
 def test_missing_book_returns_none(tmp_path: Path) -> None:

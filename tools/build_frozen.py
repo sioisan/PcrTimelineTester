@@ -118,7 +118,6 @@ def build(*, clean: bool = False, name: str, console: bool = False) -> int:
         "--icon", str(exe_icon),
         "--add-data", f"{window_icon}{os.pathsep}PcrTimelineTester",
         "--add-data", f"{ROOT / '使用说明书.md'}{os.pathsep}PcrTimelineTester",
-        "--add-data", f"{ROOT / 'icon.zip'}{os.pathsep}PcrTimelineTester",
         "--collect-all", "tkinterweb_tkhtml",
         "--noconfirm",
         "--console" if console else "--windowed",
@@ -146,23 +145,7 @@ def build(*, clean: bool = False, name: str, console: bool = False) -> int:
         return 1
     print(f"完成：{target}（{target.stat().st_size / (1 << 20):.1f} MB）")
     print(f"sha256：{_sha256(target)}")
-    pack = _copy_icon_pack(name)
-    if pack is not None:
-        print(f"图标包：{pack}（{pack.stat().st_size / (1 << 20):.1f} MB）")
     return 0
-
-
-ICON_PACK = ROOT / "icon.zip"
-
-
-def _copy_icon_pack(name: str) -> Path | None:
-    """发布版是「exe + 图标包」两个文件，这里顺手把 icon.zip 复制到 dist/。"""
-    if not ICON_PACK.is_file():
-        print("提示：项目根没有 icon.zip，这次的发布包里不会有图标包。")
-        return None
-    target = DIST / (f"{name}-icons.zip" if name == "PcrTimelineTester" else f"{name}-图标包.zip")
-    shutil.copyfile(ICON_PACK, target)
-    return target
 
 
 def main(argv: list[str] | None = None) -> int:

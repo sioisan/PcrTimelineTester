@@ -2,11 +2,8 @@
 
 from base64 import b64encode
 from html import escape
-from pathlib import Path
-import sys
-from zipfile import BadZipFile, ZipFile
 
-from .datas import cached_icon, download_icons, ex_equipment_icons, find_icon_pack, icon_codes, role_label, talent_label
+from .datas import cached_icon, download_icons, ex_equipment_icons, role_label, talent_label
 from .roster import TEAM_SIZE, lineup_combo, lineup_order
 from .savefile import _role_mastery, object_fields
 
@@ -17,20 +14,6 @@ def _icons(units, log):
         path = cached_icon(unit)
         if path is not None:
             icons[unit] = path.read_bytes()
-    pack = find_icon_pack(Path(__file__).parent, Path(__file__).resolve().parents[2],
-                          Path(sys.executable).parent, Path.cwd())
-    if pack is not None and len(icons) < len(units):
-        try:
-            with ZipFile(pack) as archive:
-                members = {Path(item.filename).name: item for item in archive.infolist() if not item.is_dir()}
-                for unit in units - icons.keys():
-                    for code in icon_codes(unit):
-                        member = members.get(f"{code}.webp")
-                        if member is not None:
-                            icons[unit] = archive.read(member)
-                            break
-        except (OSError, BadZipFile) as exc:
-            log(f"读取阵容网页图标包失败：{exc}")
     missing = units - icons.keys()
     if missing:
         download_icons(sorted(missing), log=log)

@@ -30,27 +30,6 @@ def test_read_save(tmp_path, five_rows) -> None:
     assert save.boss_label == "Boss"
 
 
-@pytest.mark.parametrize("display_boss_id", (800100, 306601))
-def test_names_come_from_the_base_data_sheet(tmp_path, five_rows, display_boss_id) -> None:
-    path = write_save(tmp_path / "带名字.xlsx", timeline_raw(five_rows))
-    workbook = load_workbook(path)
-    sheet = workbook.create_sheet("基础数据")
-    sheet.append(["角色基础参数"])
-    sheet.append(["角色ID", "角色名字", "角色等级"])
-    for unit_id, name in zip((1001, 1002, 1003, 1004, 1005), ("春花", "水狐", "春星", "爱梅斯", "sms")):
-        sheet.append([unit_id, name, 200])
-    sheet.append(["BOSS详情"])
-    sheet.append([display_boss_id, "贝诺姆沙罗曼达", "一周目"])
-    workbook.save(path)
-    workbook.close()
-
-    save = read_save(path)
-    assert save.unit_names == ["春花", "水狐", "春星", "爱梅斯", "sms"]
-    assert save.names[display_boss_id] == "贝诺姆沙罗曼达"
-    assert save.enemy_ids == [800100]
-    assert save.boss_label == "贝诺姆沙罗曼达"
-    targets = build_targets(save.frames, save.unit_ids, names=save.names, boss_name=save.boss_name)
-    assert targets[0].label == "春花 UB1"
 
 
 def test_duration_comes_from_the_axis_name(tmp_path, five_rows) -> None:

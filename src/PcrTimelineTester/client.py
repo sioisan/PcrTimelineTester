@@ -33,6 +33,13 @@ class _StatsMissing(Exception):
     """Stats were absent, usually because CalcStats was too small."""
 
 
+def require_boss_hp_support(request: dict, result: dict) -> None:
+    """Reject successful replies from servers that ignored BossHpByEnemyId."""
+    overrides = request.get("BossHpByEnemyId")
+    if isinstance(overrides, dict) and overrides and result.get("SupportsBossHpByEnemyId") is not True:
+        raise TuneError("算器不支持 BossHpByEnemyId，请更新 PCRCalculator 服务")
+
+
 @dataclass(frozen=True, slots=True)
 class BattleOutcome:
     """One evaluated frame axis (already averaged over the sample seeds).
@@ -285,11 +292,12 @@ class SimulatorClient:
             raise TuneError("模拟缓存没有填满本批结果")
         return [result for result in results if result is not None]
 
-    def _outcome(self, result: object, seed: int, index: int) -> BattleOutcome:
+    def _outcome(self, result: object, seed: int, index: int, request: dict) -> BattleOutcome:
         if not isinstance(result, dict):
             raise TuneError(f"接口回包第 {index} 项必须是对象")
         if result.get("Success") is not True:
             raise TuneError(f"战斗失败（第 {index} 项）：{result.get('Message') or '（无消息）'}")
+        require_boss_hp_support(request, result)
         current_seed = result.get("CurrentSeed")
         if isinstance(current_seed, bool) or not isinstance(current_seed, int) or current_seed != seed:
             raise TuneError(f"回包 CurrentSeed 与请求种子不符（请求 {seed}，回包 {current_seed!r}）")
@@ -358,8 +366,9 @@ class SimulatorClient:
                 owners.append(owner)
         responses = self._post_cached(requests) if use_cache else self._post(requests)
         grouped: dict[int, list[BattleOutcome]] = {}
-        for owner, seed, request_index, result in zip(owners, seeds, range(1, len(requests) + 1), responses):
-            grouped.setdefault(owner, []).append(self._outcome(result, seed, request_index))
+        for owner, seed, request_index, request, result in zip(
+                owners, seeds, range(1, len(requests) + 1), requests, responses):
+            grouped.setdefault(owner, []).append(self._outcome(result, seed, request_index, request))
         outcomes: list[BattleOutcome] = []
         for owner in range(len(candidates)):
             items = grouped.get(owner)
@@ -389,7 +398,7 @@ class SimulatorClient:
         request["CalcStats"] = FULL_CALC_STATS
         result = self._post_cached([request])[0]
         try:
-            self._outcome(result, seed, 1)
+            self._outcome(result, seed, 1, request)
         except _StatsMissing:
             return [set() for _ in self.context["PlayerList"]]
         units = [int(player["unitId"]) for player in self.context["PlayerList"]]

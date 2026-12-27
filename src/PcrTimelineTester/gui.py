@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 import traceback
+import webbrowser
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -1332,18 +1333,13 @@ class App(ttk.Frame):
         row += 1
         icon_row = ttk.Frame(roster)
         icon_row.grid(row=row, column=0, columnspan=4, sticky="ew", pady=(8, 0))
-        pack_button = ttk.Button(icon_row, text="导入图标包…", command=self.import_icon_pack)
-        pack_button.grid(row=0, column=0, sticky="w")
-        self._hint(pack_button, "选一个 icon.zip，把里面的图标解压到本机缓存目录（随发布包附带一份）。")
         fetch = ttk.Button(icon_row, text="下载选中角色的图标", command=self.download_pool_icons)
-        fetch.grid(row=0, column=1, sticky="w", padx=6)
+        fetch.grid(row=0, column=0, sticky="w")
         self._hint(fetch, "按候选池里的角色从 wthee.xyz 下载图标；后台多线程，界面不会卡。")
         ttk.Button(buttons, text="查看结果…", command=self.show_roster_results).grid(
             row=1, column=2, padx=2, pady=2, sticky="ew")
-        self.icon_bar = ttk.Progressbar(icon_row, mode="determinate", length=180)
-        self.icon_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=4)
         self.icon_status = ttk.Label(icon_row, wraplength=270, style="Muted.TLabel")
-        self.icon_status.grid(row=2, column=0, columnspan=2, sticky="w")
+        self.icon_status.grid(row=1, column=0, sticky="w")
         row += 1
         note = ttk.Label(
             roster,
@@ -2320,7 +2316,6 @@ class App(ttk.Frame):
 
         self._icon_cancel.clear()
         self._icon_total = len(units)
-        self.icon_bar.configure(maximum=max(1, len(units)), value=0)
         self.icon_status.configure(text=f"图标：0 / {len(units)}")
 
         def work() -> None:
@@ -2346,44 +2341,6 @@ class App(ttk.Frame):
             self._notice("先选候选角色。")
             return
         self.start_icon_download(units)
-
-    def import_icon_pack(self) -> None:
-        """把 icon.zip 解压进图标缓存目录（随发布包附带一份）。"""
-        from tkinter import filedialog
-
-        from . import datas as datas_module
-
-        start = Path(self.calculator_var.get().strip() or ".")
-        guess = datas_module.find_icon_pack(
-            start, Path(__file__).resolve().parents[2], Path.cwd()
-        )
-        chosen = filedialog.askopenfilename(
-            parent=self.master,
-            title="选择图标包",
-            filetypes=(("图标包", "*.zip"), ("所有文件", "*.*")),
-            initialdir=str(guess.parent if guess else start),
-            initialfile=guess.name if guess else "icon.zip",
-        )
-        if not chosen:
-            return
-        self._icon_cancel.clear()
-        self.icon_bar.configure(maximum=1, value=0)
-        self.icon_status.configure(text="图标包：正在解压…")
-        self._icons.clear()
-
-        def work() -> None:
-            try:
-                count = datas_module.import_icon_pack(
-                    Path(chosen),
-                    progress=lambda done, total, _name: self.events.put(("icons", (done, total))),
-                    log=self._log,
-                )
-                self.events.put(("icons_pack", count))
-            except Exception as exc:  # noqa: BLE001
-                self.events.put(("icons_error", str(exc)))
-
-        self._icon_worker = threading.Thread(target=work, name="icon-pack", daemon=True)
-        self._icon_worker.start()
 
     def _pool_ids(self) -> list[int]:
         raw = self.roster_pool_var.get().replace("，", ",").replace("、", ",")
@@ -2848,8 +2805,14 @@ class App(ttk.Frame):
         status = ttk.Label(footer, textvariable=self.status_var, anchor="w", style="Status.TLabel")
         status.grid(row=0, column=0, sticky="ew")
         self._hint(status, "当前状态：就绪 / 运行中 / 完成 / 出错。")
-        ttk.Label(footer, text=f"v {__version__}", style="Status.TLabel").grid(
-            row=0, column=1, sticky="e", padx=(12, 0),
+        source_link = ttk.Label(footer, text="查看源码", style="Status.TLabel", cursor="hand2")
+        source_link.grid(row=0, column=1, sticky="e", padx=(12, 8))
+        source_link.bind(
+            "<Button-1>",
+            lambda _event: webbrowser.open("https://github.com/sioisan/PcrTimelineTester"),
+        )
+        ttk.Label(footer, text=f"v{__version__}", style="Status.TLabel").grid(
+            row=0, column=2, sticky="e",
         )
 
     @staticmethod
@@ -4128,18 +4091,11 @@ class App(ttk.Frame):
                     self._on_finished(-1)
                 elif kind == "icons":
                     done, total = payload
-                    self.icon_bar.configure(maximum=max(1, total), value=done)
                     self.icon_status.configure(text=f"图标：{done} / {total}")
                 elif kind == "icons_done":
                     self.icon_status.configure(text="")
                     for refresh in self._icon_refresh:
                         refresh()
-                elif kind == "icons_pack":
-                    self._icons.clear()
-                    for refresh in self._icon_refresh:
-                        refresh()
-                    self.icon_status.configure(text=f"图标包：已导入 {payload} 个")
-                    log_batch.append(f"图标包：已导入 {payload} 个图标到 {_icon_dir_text()}")
                 elif kind == "probe":
                     self._probe_running = False
                     fill = getattr(self, "_probe_fill", None)
@@ -4151,11 +4107,6 @@ class App(ttk.Frame):
                     log_batch.append(f"[error] 试这队失败：{payload}")
                     flush_logs()
                     self._report_error(f"试这队失败：\n{payload}")
-                elif kind == "icons_error":
-                    self.icon_status.configure(text="图标包：导入失败")
-                    log_batch.append(f"[error] 导入图标包失败：{payload}")
-                    flush_logs()
-                    self._report_error(f"导入图标包失败：\n{payload}")
             except Exception as exc:  # noqa: BLE001 - keep the window alive
                 self.status_var.set(f"界面更新出错：{exc}")
         while processed < PUMP_MAX_EVENTS and time.monotonic() < deadline:

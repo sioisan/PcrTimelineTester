@@ -103,6 +103,19 @@ def test_seed_mismatch_is_rejected() -> None:
         client.close()
 
 
+def test_boss_hp_override_requires_server_support_marker() -> None:
+    client = SimulatorClient(context={**context(), "BossHpByEnemyId": {800100: 123}}, seeds=(666,))
+    client._post = lambda requests: [
+        {"Success": True, "CurrentSeed": 666, "Stats": {"TotalDamage": 1}, "BattleFrames": 1, "Result": 0}
+        for _ in requests
+    ]  # type: ignore[method-assign]
+    try:
+        with pytest.raises(TuneError, match="BossHpByEnemyId"):
+            client.evaluate([[[470.0]]])
+    finally:
+        client.close()
+
+
 def test_missing_stats_retries_once_with_full_calc_stats() -> None:
     client = SimulatorClient(context=context(), seeds=(666,), log=lambda _: None)
     state = {"first": True}

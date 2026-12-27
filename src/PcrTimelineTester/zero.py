@@ -22,6 +22,7 @@ from typing import Any, Callable, Sequence
 import httpx
 
 from .roster import POST_WORKERS, lineup_order
+from .client import TuneError, require_boss_hp_support
 from .savefile import SaveFile
 
 TEAM_SIZE = 5
@@ -535,6 +536,10 @@ class ZeroEvaluator:
         if payload.get("Success") is not True:
             message = payload.get("Message") or "未知原因"
             raise ValueError(f"模拟失败：{message}")
+        try:
+            require_boss_hp_support(request, payload)
+        except TuneError as exc:
+            raise ValueError(str(exc)) from exc
         seed = int((request.get("Settings") or {}).get("RandomSeed") or 0)
         current = payload.get("CurrentSeed")
         if current is not None and seed and int(current) != seed:

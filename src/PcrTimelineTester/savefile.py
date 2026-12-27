@@ -372,15 +372,19 @@ class SaveFile:
             "WaveGroupId": integer(group.get("waveGroupId", 0), "waveGroupId"),
             "SetToggles": [],
             "NeedOnceResult": False,
-            "UsePlayerSettingHP": bool(group.get("usePlayerSettingHP", False)),
-            "PlayerSetingHP": integer(group.get("playerSetingHP", 0), "playerSetingHP", 0),
         }
+        legacy_hp = integer(group.get("playerSetingHP", 0), "playerSetingHP", 0)
+        boss_hps = {}
+        if group.get("usePlayerSettingHP") and self.enemy_ids:
+            boss_hps[self.enemy_ids[0]] = legacy_hp
         if group.get("bossHpByEnemyId") is not None:
             overrides = object_fields(group["bossHpByEnemyId"], "bossHpByEnemyId")
-            context["BossHpByEnemyId"] = {
+            boss_hps.update({
                 integer(int(enemy_id), "enemy_id", 1): integer(hp, f"bossHpByEnemyId[{enemy_id}]", 0)
                 for enemy_id, hp in overrides.items()
-            }
+            })
+        if boss_hps:
+            context["BossHpByEnemyId"] = boss_hps
         for field_name in EVENT_FIELDS:
             saved_name = field_name[0].lower() + field_name[1:]
             if group.get(saved_name) is not None:
