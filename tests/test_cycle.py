@@ -284,7 +284,8 @@ def test_timing_review_requires_each_seed_to_pass_and_trims_disconnected_offsets
         def _post_cached(self, requests):
             return requests
 
-        def _outcome(self, row, seed, index):
+        def _outcome(self, row, seed, index, request):
+            assert request == row
             axis, _ = row
             score = 90 if seed == 667 and axis[0][0] in (298, 302) else 100
             return BattleOutcome(metric=score, damage=score, battle_frames=5399,

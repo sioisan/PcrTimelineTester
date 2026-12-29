@@ -4,6 +4,8 @@
 
 Boss 开战 HP 按新版 PCRCalculator API 使用 `BossHpByEnemyId` 逐敌人传递。请求包含 HP 覆盖时，客户端会校验回包的 `SupportsBossHpByEnemyId`，避免旧服务端忽略覆盖值。
 
+循环搜索的候选评分、容错复测、配对复测和自动起轴会沿用同一请求的 Boss HP 校验，适配新版 PCRCalculator 服务。
+
 ## 从界面开始
 
 1. 打开 `PcrTimelineTester.exe`，点「打开时间轴…」选择 Excel。使用源码时，安装 Python 3.10+，在项目目录运行 `python -m pip install -e .` 安装依赖，再运行 `.\run.bat gui`。

@@ -1375,8 +1375,10 @@ def tail_scan(axis, first, end, step):
 
 class CycleClient(SimulatorClient):
     def timing_review(self, axis, end, radius, cancelled):
-        baseline = self._post_cached([self.request_for(axis, seed) for seed in self.seeds])
-        reference = [self._outcome(row, seed, 1) for seed, row in zip(self.seeds, baseline, strict=True)]
+        baseline_requests = [self.request_for(axis, seed) for seed in self.seeds]
+        baseline = self._post_cached(baseline_requests)
+        reference = [self._outcome(row, seed, 1, request)
+                     for seed, request, row in zip(self.seeds, baseline_requests, baseline, strict=True)]
         if any(len(out.ub_frames) < 5 for out in reference):
             raise TuneError("容错复测需要算器返回五人的实际 UB 帧。")
         actual_frames = [set(map(base_frame, lane)) for lane in reference[0].ub_frames[:5]]
@@ -1415,8 +1417,11 @@ class CycleClient(SimulatorClient):
                 batch = pending[start:start + size]
                 requests = [self.request_for(candidate, seed) for candidate in batch for seed in self.seeds]
                 responses = iter(self._post_cached(requests))
+                request_iter = iter(requests)
                 for candidate in batch:
-                    outcomes = [self._outcome(next(responses), seed, 1) for seed in self.seeds]
+                    outcomes = []
+                    for seed in self.seeds:
+                        outcomes.append(self._outcome(next(responses), seed, 1, next(request_iter)))
                     passed[candidate] = all(
                         out.metric >= ref.metric and out.result == ref.result
                         and (out.result == 0 or out.battle_frames >= ref.battle_frames)
@@ -1451,7 +1456,9 @@ class CycleClient(SimulatorClient):
             results = self._post_cached(requests)
             for j, seed in enumerate(seeds[pos:pos + size]):
                 pair = results[2*j:2*j + 2]
-                a, b = (self._outcome(r, seed, k + 1) for k, r in enumerate(pair))
+                pair_requests = requests[2*j:2*j + 2]
+                a, b = (self._outcome(r, seed, k + 1, request)
+                        for k, (r, request) in enumerate(zip(pair, pair_requests, strict=True)))
                 rows.append(dict(seed=seed, original_metric=a.metric, best_metric=b.metric,
                                  original_damage=a.damage, best_damage=b.damage,
                                  original_frames=a.battle_frames, best_frames=b.battle_frames,
@@ -1476,7 +1483,7 @@ class CycleClient(SimulatorClient):
         request = self.request_for(axis, seed)
         request.update(CalcStats=1 | 2 | 4 | 16 | 32 | 64 | 256, ActionProgressFrames=list(range(30, duration * 60, 30)))
         row = self._post_cached([request])[0]
-        self._outcome(row, seed, 1)
+        self._outcome(row, seed, 1, request)
         return Trace(row["Stats"], units, row.get("EnemyList") or ())
 
     def trace_other_seeds(self, axis, units, duration, cancelled):
@@ -1489,8 +1496,8 @@ class CycleClient(SimulatorClient):
         flags = [(False,) * 5, (True,) * 5, (True, False, True, False, True),
                  (False, True, False, True, False)]
         requests = [dict(self.request_for([[] for _ in range(5)] + list(boss) if boss else [], self.seeds[0]), IsAutoMode=True, SetToggles=list(t)) for t in flags]
-        for t, response in zip(flags, self._post_cached(requests), strict=True):
-            outcome = self._outcome(response, self.seeds[0], 1)
+        for t, request, response in zip(flags, requests, self._post_cached(requests), strict=True):
+            outcome = self._outcome(response, self.seeds[0], 1, request)
             if len(outcome.ub_frames) >= 5:
                 yield "".join("O" if v else "X" for v in t), outcome.ub_frames[:5]
 
