@@ -92,6 +92,7 @@ class GaJob:
         self.baseline: Evaluation | None = None
         self.history: list[dict] = []
         self.rounds: list[dict] = []
+        self.progress_round = 1
         self.export: dict | None = None
         self._resumed = False
         self.profile_detected = False
@@ -359,6 +360,7 @@ class GaJob:
                 "damage": best.mean_damage,
                 "score": best.score(settings.battle_time),
                 "simulations": state.simulations,
+                "restart": self.progress_round,
             }
             if not self.history or self.history[-1]["generation"] != state.generation:
                 self.history.append(entry)
@@ -373,6 +375,7 @@ class GaJob:
         resume_state = self.state
         best_state = None
         for round_index in range(rounds):
+            self.progress_round = round_index + 1
             round_settings = (
                 settings if round_index == 0
                 else settings.with_changes(ga_seed=settings.ga_seed + round_index)
@@ -382,6 +385,8 @@ class GaJob:
                     f"--- 第 {round_index + 1}/{rounds} 轮：随机种子 {round_settings.ga_seed}，"
                     f"{'从检查点继续' if resume_state is not None else '重新起跑'} ---"
                 )
+            if resume_state is None:
+                self.state = None
             state = optimize(
                 initial=prepared.initial,
                 prefix=prepared.prefix,

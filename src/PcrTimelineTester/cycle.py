@@ -2131,6 +2131,7 @@ class CycleSession:
         if self.cancelled_requested:
             return
         while job.needs_polish() and not self.cancelled_requested:
+            job.progress_stage = f"精调第 {len(job.polish_history) + 1} 轮"
             job.polish()
             write_json(self.run_dir / STATE, job.checkpoint())
         self._merge_job_result(job)

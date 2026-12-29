@@ -563,6 +563,8 @@ class App(ttk.Frame):
         self.log_file = None
         self.shown_results = 0
         self.shown_history = 0
+        self._cycle_history_counts = {}
+        self._semantic_history_counts = {}
         self.last_run_dir: Path | None = None
         self.axis_dir = Path.cwd()
         # 输出根目录：载入结果轴时沿用最初那条轴的目录，免得 runs 套 runs
@@ -2677,7 +2679,7 @@ class App(ttk.Frame):
         )
         self.stop_button = ttk.Button(bar, text="停止", command=self.stop)
         self.stop_button.pack(side="left", padx=(6, 0))
-        self._hint(self.stop_button, "收尾并丢弃本次结果（不写回任何帧），已完成项留在 state.json 里可以续跑。")
+        self.stop_tip = self._hint(self.stop_button, "停止当前搜索。")
         resume_button = ttk.Button(bar, text="续跑…", command=self.resume)
         resume_button.pack(side="left", padx=(12, 0))
         self._hint(resume_button, "挑一个中断的运行目录，从 state.json 记录的进度接着调。")
@@ -3260,6 +3262,11 @@ class App(ttk.Frame):
         actions = {"frame": "开始调帧", "ga": "开始优化", "anneal": "开始退火", "roster": "开始阵容搜索",
                    "zero": "开始低押", "cycle": "开始循环搜索", AUTO_RUN: "开始挂机"}
         self.start_button.configure(text=actions[key])
+        self.stop_tip.message = (
+            "停止搜索并保存停止前已评分的最高结果，保留 state.json 供续跑。"
+            if key in (mode_registry.GA, mode_registry.ANNEAL, mode_registry.CYCLE, mode_registry.ZERO)
+            else "停止当前搜索。"
+        )
 
     # ------------------------------------------------------- settings storage
 
@@ -3783,6 +3790,8 @@ class App(ttk.Frame):
             self.save_settings()
         self.shown_results = 0
         self.shown_history = 0
+        self._cycle_history_counts.clear()
+        self._semantic_history_counts.clear()
         self.output.select(self.log_tab)
         self.shown_team = ()
         self.shown_zero = None
@@ -3790,18 +3799,43 @@ class App(ttk.Frame):
         self._result_columns(mode)
         total = len(targets) * max(1, int(getattr(settings, "job", settings).passes)) if targets else 1
         if mode == mode_registry.GA:
-            total = int(getattr(settings, "generations", 1))
+            total = int(getattr(settings, "generations", 1)) * int(getattr(settings, "restarts", 1))
         elif mode == mode_registry.ANNEAL:
-            total = int(getattr(settings, "iterations", 1)) * max(1, int(getattr(settings, "restarts", 1) or 1))
+            restarts = int(getattr(settings, "restarts", 1))
+            total = int(getattr(settings, "iterations", 1)) * max(1, restarts)
         elif mode == mode_registry.ZERO:
-            total = self.session.job.rounds_total
+            total = settings.iterations
         elif mode == mode_registry.ROSTER:
             from .roster import team_count
 
             total = max(1, team_count(settings))
         elif mode == mode_registry.CYCLE:
-            total = settings.depth or settings.polish_stalls
+            total = ((settings.depth * settings.restarts) if settings.depth
+                     else settings.polish_limit)
         self.progress.configure(maximum=max(total, 1), value=0)
+        if mode == mode_registry.GA:
+            self.counter_label.configure(
+                text=f"第 1/{settings.restarts} 轮 · 本轮 0/{settings.generations} 代 / 总进度 0/{total}"
+            )
+        elif mode == mode_registry.ANNEAL:
+            round_label = f"第 1/{settings.restarts} 轮" if settings.restarts else "第 1 轮（不限）"
+            self.counter_label.configure(
+                text=f"{round_label} · 本轮 0/{settings.iterations} 次迭代 / 总进度 0/{total}"
+            )
+        elif mode == mode_registry.ZERO:
+            unit = "代" if settings.algorithm == "ga" else "轮"
+            self.counter_label.configure(text=f"0/{settings.iterations} {unit} / 起点评估完成")
+        elif mode == mode_registry.CYCLE:
+            if settings.depth:
+                self.counter_label.configure(
+                    text=f"独立搜索 1/{settings.restarts}：已完成 0/{settings.depth} 层"
+                )
+            else:
+                self.counter_label.configure(text=f"精调 0/{settings.polish_limit} 轮")
+        elif mode == mode_registry.ROSTER:
+            self.counter_label.configure(text=f"队伍 0/{total}")
+        elif mode == mode_registry.FRAME:
+            self.counter_label.configure(text=f"已完成 0/{total} 项")
         self._set_running(True)
         self.status_var.set(f"挂机中（{self.auto_run.stage}）" if self.auto_run else f"运行中…（{spec.label}）")
         self.worker = threading.Thread(target=self._run_worker, name="tune", daemon=True)
@@ -3863,8 +3897,11 @@ class App(ttk.Frame):
         self.stop_button.configure(state="disabled")
         if self._batch_window is not None:
             self._batch_stop.configure(state="disabled")
-        self.status_var.set("收到停止请求：正在保存当前最高结果…")
-        self._append_log("收到停止请求：正在保存当前最高结果。")
+        cycle = self._mode() == mode_registry.CYCLE
+        message = ("收到停止请求：正在保存停止前最高结果…" if cycle
+                   else "收到停止请求：正在保存当前进度…")
+        self.status_var.set(message)
+        self._append_log(message.rstrip("…"))
 
     def on_close(self) -> None:
         """Closing the window mid-run must not silently swallow a half-done search."""
@@ -3876,10 +3913,16 @@ class App(ttk.Frame):
                 return
             batch = isinstance(self.session, RosterBatchSession)
             label = "挂机模式" if auto else self.session.label if batch else self._mode_spec().label
+            close_detail = (
+                "关闭窗口会保存停止前已评分的最高结果并保留 state.json。"
+                if self._mode() in (mode_registry.GA, mode_registry.ANNEAL,
+                                    mode_registry.CYCLE, mode_registry.ZERO)
+                else "关闭窗口会停止当前搜索并保留可续跑状态。"
+            )
             if not messagebox.askyesno(
                 TITLE,
                 f"{label}正在运行。\n"
-                "关闭窗口会保存停止前的最高结果并保留 state.json。\n现在停止并退出吗？",
+                f"{close_detail}\n现在停止并退出吗？",
                 parent=self._batch_window if batch else self.master,
             ):
                 return
@@ -3921,6 +3964,8 @@ class App(ttk.Frame):
             job = session.job if session else None
             if job is not None:
                 self._refresh_progress(job)
+            if code == OK:
+                self.progress.configure(value=self.progress["maximum"])
             summary = getattr(session, "summary", None) or {}
             if summary.get("teams"):
                 self._remember_roster_results(session)
@@ -4139,24 +4184,62 @@ class App(ttk.Frame):
         if type(job).__name__ == "CycleJob":
             best = f"{job.best.metric:,.0f}" if job.best else "—"
             battles = self._battle_counter(job, job.simulations)
+            session = getattr(job, "session", None)
+            phase = getattr(session, "phase", "main")
+            total_depth = getattr(getattr(session, "settings", None), "depth", job.settings.depth)
+            restart_total = getattr(getattr(session, "settings", None), "restarts", job.settings.restarts)
+            if phase == "branches":
+                branch_total = len(getattr(session, "branch_entries", ()))
+                branch_number = min(branch_total, getattr(session, "branch_cursor", 0) + 1)
+                pass_label = f"分支续跑 {branch_number}/{branch_total}"
+            elif job.settings.depth:
+                restart = min(job.restart_index + 1, restart_total)
+                pass_label = f"独立搜索 {restart}/{restart_total}"
+            else:
+                restart = min(job.restart_index + 1, restart_total)
+                pass_label = f"精调重启 {restart}/{restart_total}"
             if self.auto_run is None:
-                self.status_var.set(f"运行中…（循环搜索：{job.progress_stage}）")
+                self.status_var.set(f"运行中…（循环搜索：{pass_label} · {job.progress_stage}）")
             elif not self.auto_run.stopping:
-                self.status_var.set(f"挂机中（{self.auto_run.stage} · {job.progress_stage}）")
-            if job.settings.depth == 0:
+                self.status_var.set(f"挂机中（{self.auto_run.stage} · {pass_label} · {job.progress_stage}）")
+            if job.settings.depth == 0 or job.progress_stage.startswith("精调") or job.progress_stage.startswith("扫描"):
                 rounds = len(job.polish_history)
                 stalls = next((i for i, entry in enumerate(reversed(job.polish_history))
                                if entry["gain"] > 0), rounds)
-                self.progress.configure(value=stalls)
-                self.counter_label.configure(text=f"已精调 {rounds} 轮 / {battles} / 最优 {best}")
+                limit = max(0, job.settings.polish_limit)
+                self.progress.configure(maximum=max(1, limit, rounds), value=rounds)
+                round_text = f"已精调 {rounds}/{limit} 轮" if limit else f"已精调 {rounds} 轮"
+                self.counter_label.configure(
+                    text=f"{pass_label} / {round_text}（连续持平 {stalls} 轮） / {battles} / 最优 {best}"
+                )
                 return
-            self.progress.configure(value=len(job.history))
-            self.counter_label.configure(text=f"已完成 {len(job.history)} 层 / {battles} / 最优 {best}")
-            while self.shown_history < len(job.history):
-                entry = job.history[self.shown_history]
-                self.shown_history += 1
-                self.result_tree.insert("", "end", values=("循环搜索", self.shown_history, "", "整场最优",
+            if phase == "branches":
+                entries = getattr(session, "branch_entries", ())
+                base_work = total_depth * restart_total
+                prior_work = sum(max(0, total_depth - int(item.get("layer", 0)))
+                                 for item in entries[:getattr(session, "branch_cursor", 0)])
+                active_total = max(0, job.settings.depth)
+                completed = base_work + prior_work + min(len(job.history), active_total)
+                total_work = base_work + prior_work + active_total + sum(
+                    max(0, total_depth - int(item.get("layer", 0)))
+                    for item in entries[getattr(session, "branch_cursor", 0) + 1:]
+                )
+                layer_total = active_total
+            else:
+                total_work = total_depth * restart_total
+                completed = job.restart_index * total_depth + min(len(job.history), total_depth)
+                layer_total = total_depth
+            self.progress.configure(maximum=max(1, total_work), value=completed)
+            self.counter_label.configure(text=f"{pass_label}：已完成 {len(job.history)} / {layer_total} 层 / {battles} / 最优 {best}")
+            job_key = id(job)
+            shown = self._cycle_history_counts.get(job_key, 0)
+            while shown < len(job.history):
+                entry = job.history[shown]
+                shown += 1
+                layer_label = f"{pass_label} · 第 {shown} 层"
+                self.result_tree.insert("", "end", values=("循环搜索", layer_label, "", "整场最优",
                                                          f"{entry['damage']:,.0f}", entry["simulations"]))
+            self._cycle_history_counts[job_key] = shown
             return
         if getattr(job, "teams_total", None) is not None:  # 阵容搜索：一支一支队伍地排
             self._refresh_roster_progress(job)
@@ -4168,21 +4251,53 @@ class App(ttk.Frame):
         if items is None:  # 语义 GA / 退火：按代或按迭代推进
             history = getattr(job, "history", None) or []
             state = getattr(job, "state", None)
-            steps = len(history)
-            if state is not None and getattr(state, "iteration", 0):
-                steps = max(steps, int(state.iteration))
-            self.progress.configure(value=min(steps, int(float(self.progress["maximum"]))))
+            planned_steps = int(getattr(job.settings, "iterations", getattr(job.settings, "generations", 1)))
+            planned_rounds = int(getattr(job.settings, "restarts", 1))
+            completed_rounds = len(getattr(job, "rounds", ()))
+            current_step = int(getattr(state, "iteration", getattr(state, "generation", 0)) or 0)
+            steps = completed_rounds * planned_steps + current_step
+            if planned_rounds == 0:
+                total = max(steps + planned_steps, planned_steps)
+            else:
+                total = planned_steps * planned_rounds
+            self.progress.configure(maximum=max(1, total), value=min(steps, max(1, total)))
             best = None
             if history:
                 last = history[-1]
                 best = last.get("damage", last.get("best"))
-            counter = f"第 {steps} {_step_suffix(job)} / 模拟 {getattr(job, 'simulations', 0)} 场"
+            current_round = int(getattr(job, "progress_round", completed_rounds + 1))
+            round_label = f"第 {current_round}/{planned_rounds} 轮" if planned_rounds else f"第 {current_round} 轮（不限）"
+            counter = (f"{round_label} · 本轮 {min(current_step, planned_steps)}/{planned_steps} {_step_suffix(job)}"
+                       f" / 总进度 {steps}/{total} / 模拟 {getattr(job, 'simulations', 0)} 场")
             if best is not None:
                 counter += f" / 最优 {float(best):,.0f}"
+            job_key = id(job)
+            shown = self._semantic_history_counts.get(job_key, 0)
+            while shown < len(history):
+                entry = history[shown]
+                shown += 1
+                round_number = int(entry.get("restart", 1))
+                if _is_anneal_job(job):
+                    step = entry.get("iteration", shown)
+                    self.result_tree.insert("", "end", values=(
+                        f"第 {round_number} 轮 · 第 {step} 次迭代", step, "",
+                        f"温度 {float(entry.get('temperature', 0)):,.4f}",
+                        f"{float(entry.get('best', entry.get('damage', 0)) or 0):,.0f}",
+                        entry.get("simulations", ""),
+                    ))
+                else:
+                    generation = entry.get("generation", shown)
+                    best_generation = entry.get("best_generation", generation)
+                    note = "本代刷新" if best_generation == generation else f"最优仍来自第 {best_generation} 代"
+                    self.result_tree.insert("", "end", values=(
+                        f"第 {round_number} 轮 · 第 {generation} 代", generation, "", note,
+                        f"{float(entry.get('damage', 0)):,.0f}", entry.get("simulations", ""),
+                    ))
+            self._semantic_history_counts[job_key] = shown
             self.counter_label.configure(text=counter)
-            self._show_history(history, job)
             return
-        self.progress.configure(value=min(len(items), int(float(self.progress["maximum"]))))
+        completed_items = len(getattr(job, "done", items))
+        self.progress.configure(value=min(completed_items, int(float(self.progress["maximum"]))))
         self.counter_label.configure(
             text=f"写回 {job.written} / 跳过 {job.skipped} / 失败 {job.failed} / "
                  f"{self._battle_counter(job, job.battles)}"
@@ -4206,7 +4321,7 @@ class App(ttk.Frame):
 
         total = int(getattr(job, "teams_total", 0) or 0)
         done = int(getattr(job, "teams_done", 0) or 0)
-        self.progress.configure(maximum=max(1, total), value=done)
+        self.progress.configure(maximum=max(1, total), value=min(done, max(1, total)))
         best = getattr(job, "best_score", None)
         counter = f"队伍 {done}/{total} / 场次 {getattr(job, 'battles_done', 0)}"
         chain = getattr(job, "best_chain", None)
@@ -4242,8 +4357,8 @@ class App(ttk.Frame):
 
         unit = "代" if job.settings.algorithm == "ga" else "轮"
         done = max(0, job.rounds_done - 1)
-        total = job.settings.iterations
-        self.progress.configure(value=min(job.rounds_done, job.rounds_total))
+        total = max(0, int(job.settings.iterations))
+        self.progress.configure(maximum=max(1, total), value=min(done, max(1, total)))
         counter = f"{done}/{total} {unit} / 场次 {job.battles_done}"
         best = job.best
         if best is not None:

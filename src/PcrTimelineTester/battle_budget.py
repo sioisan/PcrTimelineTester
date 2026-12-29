@@ -72,16 +72,22 @@ def search_battles(mode, settings, *, targets=0, ub_count=0):
         return (targets * settings.job.passes * scan + 2) * settings.job.samples
     if mode == modes.GA:
         return ((settings.generations + 1) * settings.population * settings.islands * settings.restarts
-                * settings.samples + 2)
+                * settings.samples + 2 * settings.samples)
     if mode == modes.CYCLE:
         polish = settings.polish_limit * max(settings.candidates * 3, 10 * ub_count)
-        sweep = math.ceil(settings.battle_time * 60 / settings.sweep_step) * 5 if settings.sweep_step else 0
-        one = ((settings.depth * settings.width * settings.candidates * 2 + polish + sweep + 4)
-               * settings.samples + 2 * settings.review_seeds + 2 * settings.timing_radius * ub_count)
-        branch = settings.branch_starts * max(0, settings.depth - 1) * max(1, settings.candidates) * 2
-        return one * max(1, settings.restarts) + branch
+        frame_count = settings.battle_time * 60
+        sweep = (math.ceil(frame_count / settings.sweep_step) * (ub_count + 6)
+                 if settings.sweep_step else 0)
+        one_search = (settings.depth * settings.width * settings.candidates * 2 + polish + sweep + 4)
+        branch_layers = settings.branch_starts * settings.depth * max(0, settings.depth - 1) // 2
+        branch_search = branch_layers * settings.candidates * 2
+        branch_polish = settings.branch_starts * settings.depth * (polish + sweep)
+        review = 2 * settings.review_seeds + 2 * settings.timing_radius * ub_count * settings.samples
+        return ((one_search * max(1, settings.restarts) + branch_search * max(1, settings.restarts)
+                 + branch_polish * max(1, settings.restarts)) * settings.samples
+                + review + 2 * settings.samples)
     if mode == modes.ANNEAL:
-        return (settings.iterations + 1) * (settings.restarts or 4) * settings.samples + 2
+        return (settings.iterations * (settings.restarts or 4) + 2) * settings.samples
     if settings.algorithm == "ga":
         size = settings.population * settings.islands
     elif settings.algorithm == "anchor_beam":

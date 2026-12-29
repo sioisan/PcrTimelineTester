@@ -626,6 +626,7 @@ class AnnealJob:
         self.baseline: Evaluation | None = None
         self.history: list[dict] = []
         self.rounds: list[AnnealRound] = []
+        self.progress_round = 1
         self.export: dict | None = None
         self._resumed = False
         self._best_by_damage = None
@@ -703,9 +704,12 @@ class AnnealJob:
         index = 0
         while unlimited or index < planned:
             index += 1
+            self.progress_round = index
             if self.cancelled_requested:
                 raise AnnealCancelled()
             resume = self.state if index == 1 else None
+            if resume is None:
+                self.state = None
             seed = int(self.settings.seed) + index - 1
             if planned > 1 or unlimited:
                 self.log(
@@ -732,7 +736,7 @@ class AnnealJob:
                 if exc.state is not None:
                     self.state = exc.state
                 raise
-            self.history.extend(history)
+            self.history.extend({**entry, "restart": index} for entry in history)
             score = state.best.evaluation.score(float(self.settings.battle_time)) if state.best else float("-inf")
             rank = _evaluation_key(state.best.evaluation, float(self.settings.battle_time)) if state.best else (-1, score)
             self.rounds.append(

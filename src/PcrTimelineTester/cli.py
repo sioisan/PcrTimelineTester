@@ -496,7 +496,7 @@ def _command_tune(args: argparse.Namespace) -> int:
     for line in spec.plan(save, settings):
         print(line)
     print(f"运行目录 {run_dir}")
-    note = "会保存停止时最高结果" if mode == mode_registry.ZERO else "不会导出任何结果"
+    note = "会保存停止时最高结果" if mode in (mode_registry.ZERO, mode_registry.CYCLE) else "不会导出任何结果"
     return _run_session(spec, save, settings, run_dir, note=note)
 
 
@@ -543,7 +543,7 @@ def _command_resume(args: argparse.Namespace) -> int:
     endpoint = getattr(args, "endpoint", None) or endpoint
     if endpoint:
         settings = replace(settings, endpoint=endpoint)
-    note = "会保存停止时最高结果" if mode == mode_registry.ZERO else "不会导出任何结果"
+    note = "会保存停止时最高结果" if mode in (mode_registry.ZERO, mode_registry.CYCLE) else "不会导出任何结果"
     return _run_session(spec, save, settings, run_dir, resume_state=state, note=note)
 
 
